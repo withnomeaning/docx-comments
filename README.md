@@ -1,31 +1,34 @@
 # docx-comments ✍️
 
-给 Word 文档加批注，不用打开 Word/WPS。用 python-docx + lxml 直接操作 XML。
+python-docx doesn't support writing comments (annotations) to Word documents. The internet says "just use lxml to build comment elements." The internet is wrong — or at least incomplete.
 
-听起来简单，实际上 OOXML 的批注机制坑多到离谱。这个 skill 是踩完坑之后总结的完整方案。
+Here's what actually happens when you try:
+- python-docx saves the file and **overwrites your new comments.xml** with the old one
+- If the original file already has comments, your IDs collide
+- If it doesn't have comments.xml at all, you need to manually register Content_Types and relationships
+- Chinese curly quotes `""` break Python string parsing in unexpected ways
 
-## 为什么需要这个
+This skill is the complete solution, built from actually hitting every one of these walls.
 
-python-docx 本身不支持写批注。网上的教程大多只讲到"用 lxml 构造 comment 元素"，但实际跑起来会发现：
+## ⚡ Quick Start
 
-- python-docx 保存时会把旧的 `comments.xml` 原样写回 zip，你新加的批注全丢了
-- 原文件已有批注的话，comment id 会冲突
-- 原文件没有 `comments.xml` 的话，还得手动加 Content_Types 和 rels
-- 中文弯引号 `""` 在 Python 字符串里会炸
+```bash
+# Install
+git clone https://github.com/withnomeaning/docx-comments.git ~/.openclaw/skills/docx-comments
 
-这个 skill 用**两步法**解决所有问题。
+# Dependency
+pip3 install python-docx  # (auto-installs lxml)
+```
 
-## 核心方案：两步法
+Once installed, tell your agent "add comments to this doc" or "review this document" and it handles the rest.
 
-关键思路：python-docx 管 `document.xml`，手动管 `comments.xml`，各管各的。
+## 🔧 The Two-Step Method
 
-### Step A — python-docx 写标记
+The core insight: let python-docx handle `document.xml`, manually handle `comments.xml`. Don't let them interfere with each other.
 
-用 python-docx 在 document.xml 中插入三个元素：
+### Step A — Write markers into document.xml (via python-docx)
 
-- `commentRangeStart` — 批注范围起点
-- `commentRangeEnd` — 批注范围终点
-- `commentReference` — 批注引用标记
+Insert three elements per comment: `commentRangeStart`, `commentRangeEnd`, and `commentReference`.
 
 ```python
 from docx import Document
@@ -44,7 +47,7 @@ for para_idx, hint, text in annotations:
     para = doc.paragraphs[para_idx]
     pxml = para._element
 
-    # 找包含 hint 文字的 run
+    # Find the run containing the target text
     target_run = None
     for run in para.runs:
         if run.text and hint in run.text:
@@ -73,36 +76,37 @@ for para_idx, hint, text in annotations:
         run_el.addnext(range_end)
         range_end.addnext(ref_run)
     else:
-        # 整段标注（fallback）
+        # Fallback: annotate entire paragraph
         if len(pxml) > 0:
             pxml.insert(0, range_start)
         pxml.append(range_end)
         pxml.append(ref_run)
 
-doc.save(tmp_path)
+doc.save(tmp_path)  # Markers are in document.xml now, but comments.xml is still stale
 ```
 
-### Step B — 手动替换 comments.xml
+### Step B — Build comments.xml and replace it in the zip
 
-python-docx 保存后，document.xml 里的标记已经有了，但 comments.xml 还是旧的。手动构建新的 comments.xml 然后替换 zip 里的文件：
+After python-docx saves, manually construct the real comments.xml and swap it into the docx zip:
 
 ```python
 import zipfile, shutil
+from datetime import datetime
 
-# 构建 comment 元素
+# Build comment elements
 comment_el = etree.SubElement(comments_root, qn('w:comment'))
 comment_el.set(qn('w:id'), str(cid))
-comment_el.set(qn('w:author'), '小新')
-comment_el.set(qn('w:date'), now)
+comment_el.set(qn('w:author'), 'Reviewer')
+comment_el.set(qn('w:date'), datetime.now().strftime('%Y-%m-%dT%H:%M:%S+00:00'))
 cp = etree.SubElement(comment_el, qn('w:p'))
 cr = etree.SubElement(cp, qn('w:r'))
 ct = etree.SubElement(cr, qn('w:t'))
-ct.text = '批注内容'
+ct.text = 'Your comment text here'
 ct.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
 
 updated_blob = etree.tostring(comments_root, xml_declaration=True, encoding='UTF-8', standalone=True)
 
-# 替换 zip 中的 comments.xml
+# Replace comments.xml inside the zip
 shutil.copy2(tmp_path, dst_path)
 with zipfile.ZipFile(dst_path, 'r') as zin:
     items = {name: zin.read(name) for name in zin.namelist()}
@@ -113,11 +117,11 @@ with zipfile.ZipFile(dst_path, 'w', zipfile.ZIP_DEFLATED) as zout:
         zout.writestr(name, data)
 ```
 
-## 🔧 处理边界情况
+## 🧩 Edge Cases
 
-### 原文件已有批注
+### File already has comments
 
-先解析已有的 max_id，从 max_id + 1 开始编号：
+Parse existing IDs first, start from `max_id + 1`:
 
 ```python
 z = zipfile.ZipFile(src_path, 'r')
@@ -129,9 +133,9 @@ if has_comments:
     max_id = max((int(c.get('{%s}id' % W)) for c in existing), default=-1)
 ```
 
-### 原文件没有 comments.xml
+### File has no comments.xml at all
 
-需要手动注册 Content_Type 和 Relationship。用 python-docx 的 Part API 处理：
+Need to register Content_Type and Relationship manually. python-docx's Part API handles this:
 
 ```python
 from docx.opc.part import Part
@@ -141,7 +145,7 @@ comments_part = Part(
     PackURI('/word/comments.xml'),
     'application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml',
     initial_comments_xml.encode('utf-8'),
-    doc.part
+    doc.part  # not doc.part.package
 )
 doc.part.relate_to(
     comments_part,
@@ -149,59 +153,51 @@ doc.part.relate_to(
 )
 ```
 
-### 中文弯引号
+## 🪤 Pitfalls (all verified the hard way)
 
-```python
-LQ = '\u201c'  # "
-RQ = '\u201d'  # "
-# 拼接：  "建议改为" + LQ + "央媒" + RQ
-```
+| Problem | Cause | Fix |
+|---------|-------|-----|
+| Comments written but invisible in WPS/Word | python-docx save overwrites comments.xml with old version | Two-step method: save markers first, then manually replace zip contents |
+| `Duplicate name: word/comments.xml` | Original file already had comments.xml, code created another | Check for existing comments.xml before creating |
+| Python syntax error from nowhere | Chinese curly quotes `""` parsed as string delimiters | Use `\u201c`/`\u201d` variables |
+| `run.text` is None crash | Some runs have formatting but no text | Guard with `if run.text and hint in run.text` |
+| Comment ID collision | Started IDs from 0 without checking existing comments | Parse `max_id` from existing comments first |
+| Part constructor error | Wrong 4th argument | Use `doc.part` not `doc.part.package` |
 
-## 🪤 踩坑记录
+## 📚 OOXML Tips (from experience)
 
-| 坑 | 原因 | 解法 |
-|----|------|------|
-| 批注写了但 WPS 不显示 | python-docx save 把旧 comments.xml 原样写回 | 两步法：先 save 写标记，再手动替换 zip |
-| `Duplicate name: word/comments.xml` | 原文件已有 comments.xml 又新建了一个 | 先检查是否已有，已有则追加 |
-| Python 语法错误 | 中文弯引号被当成字符串定界符 | 用 `\u201c`/`\u201d` 变量 |
-| `run.text` 为 None 崩溃 | 某些 run 只有格式没有文字 | 加 `if run.text and hint in run.text` |
-| comment id 冲突 | 没查原有批注的 id 就从 0 开始 | 先解析 max_id |
-| Part 构造报错 | 第 4 个参数传错 | 用 `doc.part` 不是 `doc.part.package` |
+General rules for anyone doing Word automation:
 
-## 📚 OOXML 注意事项
+- **Only modify the runs you need to** — rewriting a whole paragraph destroys formatting, tracked changes, bookmarks, and comment anchors
+- A single visible sentence may be split across multiple runs, bookmarks, and revision tags
+- When editing existing files, **extend the existing style system** — don't invent new styles
+- List numbering is part of Word's numbering definition system, not Unicode characters
+- Content that looks fine in Word may break in WPS/LibreOffice — table widths and margins are the usual culprits
+- With track changes enabled, "visible text" is not everything — deleted text is still in the XML
 
-从实战中总结的一些通用规则，做 Word 自动化都用得上：
-
-- **只改需要改的 run**，不要重写整段——否则破坏格式、审阅记录、书签、批注锚点
-- 一段可见文字可能被拆分到多个 run、bookmark、revision tag 中
-- 编辑已有文件时**扩展现有样式体系**，不要发明新样式
-- 列表编号是 Word numbering 定义系统的一部分，不是 Unicode 字符
-- Word 里正常的内容在 WPS/LibreOffice 可能变形，表格宽度和边距是常见漂移来源
-- 启用修订模式时，"可见文字"不是全部——删除的文字仍在 XML 中
-
-## 📦 安装
+## 📦 Install
 
 ```bash
 # ClawHub
 clawhub install docx-comments
 
-# 手动
+# Manual
 git clone https://github.com/withnomeaning/docx-comments.git ~/.openclaw/skills/docx-comments
 ```
 
-## 📋 依赖
+## Requirements
 
 - Python 3.6+
-- python-docx（`pip3 install python-docx`，会自动装 lxml）
+- python-docx (`pip3 install python-docx`, auto-installs lxml)
 
-## 📁 文件结构
+## 📁 Structure
 
 ```
 docx-comments/
-└── SKILL.md    # 完整方案 + 代码模板 + 踩坑记录
+└── SKILL.md    # Complete solution + code templates + pitfall log
 ```
 
-纯指令型 skill，没有独立脚本。SKILL.md 里的代码片段直接复制就能用。
+Pure instruction skill — no standalone scripts. The code in SKILL.md is copy-paste ready.
 
 ## License
 
